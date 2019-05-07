@@ -3,8 +3,8 @@ use std::fmt;
 use std::fs::{self, FileType};
 use std::path::{Path, PathBuf};
 
-use crate::error::Error;
 use crate::Result;
+use crate::error::Error;
 
 /// A directory entry.
 ///
