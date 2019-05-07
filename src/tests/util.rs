@@ -1,11 +1,28 @@
-use std::env;
-use std::error;
-use std::fs::{self, File};
-use std::io;
-use std::path::{Path, PathBuf};
-use std::result;
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+};
 
-use crate::{DirEntry, Error};
+use anyhow::Context;
+
+use super::doctest_helper::tempdir;
+use crate::{
+    FileType,
+    cursor::{Cursor, Dir, dir::DirCursorBuffer},
+};
+
+/// Skip the current test if the current environment doesn't support symlinks.
+#[macro_export]
+macro_rules! skip_if_no_symlinks {
+    () => {
+        if !$crate::tests::util::symlink_file_works() {
+            eprintln!("skipping test because symlinks don't work");
+            return;
+        }
+    };
+}
 
 /// Create an error from a format!-like syntax.
 #[macro_export]
@@ -15,75 +32,20 @@ macro_rules! err {
     }
 }
 
-/// A convenient result type alias.
-pub type Result<T> = result::Result<T, Box<dyn error::Error + Send + Sync>>;
-
-/// The result of running a recursive directory iterator on a single directory.
-#[derive(Debug)]
-pub struct RecursiveResults {
-    ents: Vec<DirEntry>,
-    errs: Vec<Error>,
-}
-
-impl RecursiveResults {
-    /// Return all of the errors encountered during traversal.
-    pub fn errs(&self) -> &[Error] {
-        &self.errs
-    }
-
-    /// Assert that no errors have occurred.
-    pub fn assert_no_errors(&self) {
-        assert!(
-            self.errs.is_empty(),
-            "expected to find no errors, but found: {:?}",
-            self.errs
-        );
-    }
-
-    /// Return all the successfully retrieved directory entries in the order
-    /// in which they were retrieved.
-    pub fn ents(&self) -> &[DirEntry] {
-        &self.ents
-    }
-
-    /// Return all paths from all successfully retrieved directory entries.
-    ///
-    /// This does not include paths that correspond to an error.
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.ents.iter().map(|d| d.path().to_path_buf()).collect()
-    }
-
-    /// Return all the successfully retrieved directory entries, sorted
-    /// lexicographically by their full file path.
-    pub fn sorted_ents(&self) -> Vec<DirEntry> {
-        let mut ents = self.ents.clone();
-        ents.sort_by(|e1, e2| e1.path().cmp(e2.path()));
-        ents
-    }
-
-    /// Return all paths from all successfully retrieved directory entries,
-    /// sorted lexicographically.
-    ///
-    /// This does not include paths that correspond to an error.
-    pub fn sorted_paths(&self) -> Vec<PathBuf> {
-        self.sorted_ents().into_iter().map(|d| d.into_path()).collect()
-    }
-}
-
 /// A helper for managing a directory in which to run tests.
 ///
 /// When manipulating paths within this directory, paths are interpreted
 /// relative to this directory.
 #[derive(Debug)]
-pub struct Dir {
-    dir: TempDir,
+pub struct TempDir {
+    dir: tempfile::TempDir,
 }
 
-impl Dir {
+impl TempDir {
     /// Create a new empty temporary directory.
-    pub fn tmp() -> Dir {
-        let dir = TempDir::new().unwrap();
-        Dir { dir }
+    pub fn new() -> TempDir {
+        let dir = tempdir().unwrap();
+        TempDir { dir }
     }
 
     /// Return the path to this directory.
@@ -96,20 +58,16 @@ impl Dir {
         self.path().join(path)
     }
 
-    /// Run the given iterator and return the result as a distinct collection
-    /// of directory entries and errors.
-    pub fn run_recursive<I>(&self, it: I) -> RecursiveResults
-    where
-        I: IntoIterator<Item = result::Result<DirEntry, Error>>,
-    {
-        let mut results = RecursiveResults { ents: vec![], errs: vec![] };
-        for result in it {
-            match result {
-                Ok(ent) => results.ents.push(ent),
-                Err(err) => results.errs.push(err),
-            }
+    /// Configure a snapshot, with extra fields disabled by default.
+    pub fn snapshot(&self) -> SnapshotBuilder<'_> {
+        SnapshotBuilder {
+            root: self.path(),
+            file_name: false,
+            root_file_name: false,
+            readonly: false,
+            parent: false,
+            sort: true,
         }
-        results
     }
 
     /// Create a directory at the given path, while creating all intermediate
@@ -117,8 +75,8 @@ impl Dir {
     pub fn mkdirp<P: AsRef<Path>>(&self, path: P) {
         let full = self.join(path);
         fs::create_dir_all(&full)
-            .map_err(|e| {
-                err!("failed to create directory {}: {}", full.display(), e)
+            .with_context(|| {
+                format!("failed to create directory {}", full.display())
             })
             .unwrap();
     }
@@ -128,8 +86,8 @@ impl Dir {
     pub fn touch<P: AsRef<Path>>(&self, path: P) {
         let full = self.join(path);
         File::create(&full)
-            .map_err(|e| {
-                err!("failed to create file {}: {}", full.display(), e)
+            .with_context(|| {
+                format!("failed to create file {}", full.display())
             })
             .unwrap();
     }
@@ -148,29 +106,7 @@ impl Dir {
         src: P1,
         link_name: P2,
     ) {
-        #[cfg(windows)]
-        fn imp(src: &Path, link_name: &Path) -> io::Result<()> {
-            use std::os::windows::fs::symlink_file;
-            symlink_file(src, link_name)
-        }
-
-        #[cfg(unix)]
-        fn imp(src: &Path, link_name: &Path) -> io::Result<()> {
-            use std::os::unix::fs::symlink;
-            symlink(src, link_name)
-        }
-
-        let (src, link_name) = (self.join(src), self.join(link_name));
-        imp(&src, &link_name)
-            .map_err(|e| {
-                err!(
-                    "failed to symlink file {} with target {}: {}",
-                    src.display(),
-                    link_name.display(),
-                    e
-                )
-            })
-            .unwrap()
+        symlink_file(self.join(src), self.join(link_name)).unwrap()
     }
 
     /// Create a directory symlink to the given src with the given link name.
@@ -179,74 +115,384 @@ impl Dir {
         src: P1,
         link_name: P2,
     ) {
-        #[cfg(windows)]
-        fn imp(src: &Path, link_name: &Path) -> io::Result<()> {
-            use std::os::windows::fs::symlink_dir;
-            symlink_dir(src, link_name)
-        }
-
-        #[cfg(unix)]
-        fn imp(src: &Path, link_name: &Path) -> io::Result<()> {
-            use std::os::unix::fs::symlink;
-            symlink(src, link_name)
-        }
-
-        let (src, link_name) = (self.join(src), self.join(link_name));
-        imp(&src, &link_name)
-            .map_err(|e| {
-                err!(
-                    "failed to symlink directory {} with target {}: {}",
-                    src.display(),
-                    link_name.display(),
-                    e
-                )
-            })
-            .unwrap()
+        symlink_dir(self.join(src), self.join(link_name)).unwrap()
     }
 }
 
-/// A simple wrapper for creating a temporary directory that is automatically
-/// deleted when it's dropped.
-///
-/// We use this in lieu of tempfile because tempfile brings in too many
-/// dependencies.
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+/// Configure optional fields without retaining a traversal cursor.
 #[derive(Debug)]
-pub struct TempDir(PathBuf);
+pub struct SnapshotBuilder<'a> {
+    root: &'a Path,
+    file_name: bool,
+    root_file_name: bool,
+    readonly: bool,
+    parent: bool,
+    sort: bool,
+}
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+impl<'a> SnapshotBuilder<'a> {
+    /// Include the entry's file name in addition to its path.
+    ///
+    /// This excludes the root file name, but one can override that with the
+    /// `root_file_name` option.
+    pub fn file_name(mut self, enabled: bool) -> SnapshotBuilder<'a> {
+        self.file_name = enabled;
+        self
+    }
+
+    /// Include the root entry's file name in addition to its path.
+    pub fn root_file_name(mut self, enabled: bool) -> SnapshotBuilder<'a> {
+        self.root_file_name = enabled;
+        self
+    }
+
+    /// Include read-only permissions without following symlinks.
+    pub fn readonly(mut self, enabled: bool) -> SnapshotBuilder<'a> {
+        self.readonly = enabled;
+        self
+    }
+
+    /// Include whether a recursive entry has an open parent handle.
+    pub fn parent(mut self, enabled: bool) -> SnapshotBuilder<'a> {
+        self.parent = enabled;
+        self
+    }
+
+    /// Sort entries by path. Disable this to check traversal order.
+    pub fn sort(mut self, enabled: bool) -> SnapshotBuilder<'a> {
+        self.sort = enabled;
+        self
+    }
+
+    /// Snapshot full paths, indented by depth.
+    #[track_caller]
+    pub fn recursive(&self, cursor: &mut Cursor) -> String {
+        let mut lines = vec![];
+        while let Some(result) = cursor.next() {
+            let line = match result {
+                Ok(entry) => {
+                    let dent = entry.dir_entry();
+                    let depth = entry.depth();
+                    let (path, mut line) = self.entry(
+                        dent.path(),
+                        dent.file_name(),
+                        dent.file_type(),
+                        Some(depth),
+                        || match entry.parent() {
+                            Some(parent) => parent
+                                .symlink_metadata(dent.file_name())
+                                .map(|metadata| {
+                                    metadata.permissions().readonly()
+                                }),
+                            None => fs::symlink_metadata(entry.path()).map(
+                                |metadata| metadata.permissions().readonly(),
+                            ),
+                        },
+                    );
+                    if self.parent {
+                        line.push_str(&format!(
+                            " parent={}",
+                            entry.parent().is_some()
+                        ));
+                    }
+                    (path, Some(depth), line)
+                }
+                Err(err) => {
+                    let path =
+                        self.relative_path(err.path().unwrap_or(self.root));
+                    let depth = err.depth();
+                    let message = self.error(err);
+                    #[cfg(windows)]
+                    let message = message.replace('\\', "/");
+                    (path, Some(depth), format!("error {message:?}"))
+                }
+            };
+            lines.push(line);
+        }
+        render_snapshot(lines, vec![], self.sort)
+    }
+
+    /// Snapshot filenames from one directory, recording errors and continuing.
+    #[track_caller]
+    pub fn non_recursive(&self, dir: Dir) -> String {
+        let mut cursor = match dir.into_cursor() {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                return render_snapshot(
+                    vec![],
+                    vec![self.error(err)],
+                    self.sort,
+                );
+            }
+        };
+        let mut buf = DirCursorBuffer::new();
+        let mut lines = vec![];
+        let mut errors = vec![];
+        loop {
+            match cursor.advance(&mut buf) {
+                Ok(true) => {
+                    let entry = buf.current();
+                    let file_name = entry.file_name();
+                    if file_name == "." || file_name == ".." {
+                        continue;
+                    }
+                    let (path, line) = self.entry(
+                        Path::new(file_name),
+                        file_name,
+                        FileType(entry.file_type()),
+                        None,
+                        || {
+                            cursor.dir().symlink_metadata(file_name).map(
+                                |metadata| metadata.permissions().readonly(),
+                            )
+                        },
+                    );
+                    lines.push((path, None, line));
+                }
+                Ok(false) => break,
+                Err(err) => errors.push(self.error(err)),
+            }
+        }
+        render_snapshot(lines, errors, self.sort)
+    }
+
+    fn entry(
+        &self,
+        path: &Path,
+        file_name: &OsStr,
+        file_type: FileType,
+        depth: Option<usize>,
+        readonly: impl FnOnce() -> io::Result<bool>,
+    ) -> (PathBuf, String) {
+        let path = self.relative_path(path);
+        let kind = if file_type.is_symlink() {
+            "symlink"
+        } else if file_type.is_dir() {
+            "dir"
+        } else if file_type.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        let mut line = format!("{kind} {}", format_snapshot_path(&path));
+        if self.file_name
+            && (depth.map_or(false, |depth| depth > 0) || self.root_file_name)
+        {
+            let name = self.relative_path(Path::new(file_name));
+            line.push_str(&format!(
+                " file_name={}",
+                format_snapshot_path(&name),
+            ));
+        }
+        if self.readonly {
+            match readonly().context("failed to read metadata") {
+                Ok(value) => line.push_str(&format!(" readonly={value}")),
+                Err(err) => {
+                    let message = self.error(err);
+                    line.push_str(&format!(" readonly=error({message:?})"));
+                }
+            }
+        }
+        (path, line)
+    }
+
+    fn error(&self, err: impl Into<anyhow::Error>) -> String {
+        let err: anyhow::Error = err.into();
+        // OS error messages can vary by platform, locale and Wine version.
+        err.chain()
+            .map(|cause| match cause.downcast_ref::<io::Error>() {
+                Some(err) if err.raw_os_error().is_some() => {
+                    format!("{:?}", err.kind())
+                }
+                _ => cause.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(": ")
+            .replace(self.root.to_string_lossy().as_ref(), ".")
+    }
+
+    fn relative_path(&self, path: &Path) -> PathBuf {
+        let path = path.strip_prefix(self.root).unwrap_or(path);
+        if path.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            path.to_path_buf()
+        }
     }
 }
 
-impl TempDir {
-    /// Create a new empty temporary directory under the system's configured
-    /// temporary directory.
-    pub fn new() -> Result<TempDir> {
-        #[allow(deprecated)]
-        use std::sync::atomic::{AtomicUsize, Ordering, ATOMIC_USIZE_INIT};
+type SnapshotLine = (PathBuf, Option<usize>, String);
 
-        static TRIES: usize = 100;
-        #[allow(deprecated)]
-        static COUNTER: AtomicUsize = ATOMIC_USIZE_INIT;
+fn format_snapshot_path(path: &Path) -> String {
+    let name = format!("{path:?}");
+    #[cfg(windows)]
+    let name = name.replace(r"\\", "/");
+    name
+}
 
-        let tmpdir = env::temp_dir();
-        for _ in 0..TRIES {
-            let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let path = tmpdir.join("rust-walkdir").join(count.to_string());
-            if path.is_dir() {
-                continue;
+fn render_snapshot(
+    mut lines: Vec<SnapshotLine>,
+    mut errors: Vec<String>,
+    sort: bool,
+) -> String {
+    if sort {
+        lines.sort_unstable();
+    }
+    let mut lines: Vec<_> = lines
+        .into_iter()
+        .map(|(_, depth, line)| {
+            let depth = depth.unwrap_or(0);
+            format!("{}{line}", "  ".repeat(depth))
+        })
+        .collect();
+    errors.sort_unstable();
+    lines.extend(
+        errors.into_iter().map(|message| format!("error {message:?}")),
+    );
+    lines.join("\n")
+}
+
+/// Test whether file symlinks are believed to work on in this environment.
+///
+/// If they work, then return true, otherwise return false.
+pub fn symlink_file_works() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 0 = untried
+    // 1 = works
+    // 2 = does not work
+    static WORKS: AtomicUsize = AtomicUsize::new(0);
+
+    let status = WORKS.load(Ordering::SeqCst);
+    if status != 0 {
+        return status == 1;
+    }
+
+    let tmp = tempdir().unwrap();
+    let foo = tmp.path().join("foo");
+    let foolink = tmp.path().join("foo-link");
+    File::create(&foo)
+        .with_context(|| {
+            format!("error creating file {} for link test", foo.display())
+        })
+        .unwrap();
+    if let Err(_) = symlink_file(&foo, &foolink) {
+        WORKS.store(2, Ordering::SeqCst);
+        return false;
+    }
+    if let Err(_) = fs::read(&foolink) {
+        WORKS.store(2, Ordering::SeqCst);
+        return false;
+    }
+    WORKS.store(1, Ordering::SeqCst);
+    true
+}
+
+/// Whether the Windows tests are running under Wine.
+#[cfg(windows)]
+pub fn is_wine() -> bool {
+    use windows_sys::{
+        Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        core::w,
+    };
+
+    // SAFETY: The name is a static, NUL-terminated wide string.
+    let module = unsafe { GetModuleHandleW(w!("ntdll.dll")) };
+    if module.is_null() {
+        return false;
+    }
+    // SAFETY: ntdll remains loaded for the process lifetime, and the export
+    // name is a static, NUL-terminated string. The function is never called.
+    unsafe {
+        GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+/// Create a file symlink to the given src with the given link name.
+fn symlink_file<P1: AsRef<Path>, P2: AsRef<Path>>(
+    src: P1,
+    link_name: P2,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    fn imp(src: &Path, link_name: &Path) -> anyhow::Result<()> {
+        use std::os::windows::fs::symlink_file;
+        Ok(symlink_file(src, link_name)?)
+    }
+
+    #[cfg(unix)]
+    fn imp(src: &Path, link_name: &Path) -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        symlink(src, link_name)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn imp(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    imp(src.as_ref(), link_name.as_ref()).with_context(|| {
+        format!(
+            "failed to symlink file {} with target {}",
+            src.as_ref().display(),
+            link_name.as_ref().display(),
+        )
+    })
+}
+
+/// Create a directory symlink to the given src with the given link name.
+fn symlink_dir<P1: AsRef<Path>, P2: AsRef<Path>>(
+    src: P1,
+    link_name: P2,
+) -> anyhow::Result<()> {
+    let (src, link_name) = (src.as_ref(), link_name.as_ref());
+    cfg_select_expr! {
+        all(target_os = "wasi", target_env = "p1") => {
+            wasi_symlink_dir(src, link_name)
+        },
+        _ => super::doctest_helper::symlink_dir(src, link_name),
+    }
+    .with_context(|| {
+        format!(
+            "failed to symlink directory {} with target {}",
+            link_name.display(),
+            src.display(),
+        )
+    })
+}
+
+#[cfg(all(target_os = "wasi", target_env = "p1"))]
+fn wasi_symlink_dir(src: &Path, link_name: &Path) -> io::Result<()> {
+    use crate::os::unix::util::{path_with_cstr, to_err_with};
+
+    // Wasmtime requires a relative target. Walk up from the link's parent
+    // to the nearest shared ancestor, then append the target's suffix.
+    let mut base = link_name.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut target = PathBuf::new();
+    loop {
+        if let Ok(suffix) = src.strip_prefix(base) {
+            if target.as_os_str().is_empty() && suffix.as_os_str().is_empty() {
+                target.push(".");
+            } else {
+                target.push(suffix);
             }
-            fs::create_dir_all(&path).map_err(|e| {
-                err!("failed to create {}: {}", path.display(), e)
-            })?;
-            return Ok(TempDir(path));
+            break;
         }
-        Err(err!("failed to create temp dir after {} tries", TRIES))
+        base = base.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        target.push("..");
     }
-
-    /// Return the underlying path to this temporary directory.
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
+    path_with_cstr(&target, &|target| {
+        path_with_cstr(link_name, &|link_name| {
+            // SAFETY: Both paths are NUL-terminated and valid for the call.
+            to_err_with(|| unsafe {
+                libc::symlink(target.as_ptr(), link_name.as_ptr())
+            })
+            .map(drop)
+        })
+    })
 }

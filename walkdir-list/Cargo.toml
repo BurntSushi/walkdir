@@ -1,22 +1,15 @@
 [package]
-publish = false
-name = "walkdir-bin"
-version = "0.0.0"
-authors = ["Andrew Gallant <jamslam@gmail.com>"]
-description = "A simple command line tool for playing with walkdir on the CLI."
-documentation = "https://docs.rs/walkdir"
-repository = "https://github.com/BurntSushi/walkdir"
-keywords = ["walk", "directory", "recursive", "find"]
-license = "Unlicense OR MIT"
-categories = ["command-line-utilities"]
-edition = "2018"
-
-[[bin]]
 name = "walkdir-list"
-path = "main.rs"
+version = "0.1.0"
+publish = false
+description = "List directory contents using different traversal backends"
+edition = "2024"
+rust-version = "1.85"
 
 [dependencies]
-atty = "0.2.11"
-bstr = { version = "0.1.2", default-features = false, features = ["std"] }
-clap = { version = "2.33.0", default-features = false }
-walkdir = { version = "*", path = ".." }
+anyhow = "1.0.105"
+clap = { version = "4.6.0", features = ["derive"] }
+grep-cli = "0.1.12"
+termcolor = "1.4.1"
+walkdir = { path = ".." }
+walkdir2 = { package = "walkdir", version = "2" }

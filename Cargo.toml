@@ -8,22 +8,44 @@ repository = "https://github.com/BurntSushi/walkdir"
 readme = "README.md"
 keywords = ["directory", "recursive", "walk", "iterator"]
 categories = ["filesystem"]
-license = "Unlicense/MIT"
-exclude = ["/ci/*", "/.travis.yml", "/appveyor.yml"]
-edition = "2018"
-
-[badges]
-travis-ci = { repository = "BurntSushi/walkdir" }
-appveyor = { repository = "BurntSushi/walkdir" }
+license = "Unlicense OR MIT"
+edition = "2024"
+rust-version = "1.85"
 
 [workspace]
 members = ["walkdir-list"]
+resolver = "3"
 
 [dependencies]
-same-file = "1.0.1"
+same-file = "1.0.6"
 
-[target.'cfg(windows)'.dependencies.winapi-util]
-version = "0.1.1"
+[target.'cfg(any(unix, all(target_os = "wasi", target_env = "p1")))'.dependencies.libc]
+version = "0.2.182"
+
+[target.'cfg(target_os = "dragonfly")'.build-dependencies]
+cc = "1.0.36"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+]
 
 [dev-dependencies]
+anyhow = "1.0.105"
 doc-comment = "0.3"
+insta = "1.49"
+tempfile = "3.27.0"
+
+[profile.release]
+debug = true

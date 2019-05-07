@@ -39,10 +39,10 @@ jobs:
         include:
         - build: pinned
           os: ubuntu-latest
-          rust: 1.60.0
+          rust: 1.85.0
         - build: pinned-win
           os: windows-latest
-          rust: 1.60.0
+          rust: 1.85.0
         - build: stable
           os: ubuntu-latest
           rust: stable
@@ -63,7 +63,7 @@ jobs:
           rust: stable-x86_64-gnu
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
     - name: Install Rust
       uses: dtolnay/rust-toolchain@master
       with:
@@ -80,11 +80,140 @@ jobs:
         cargo build --verbose
         cargo test --verbose
 
+  test-linux-target:
+    name: test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: x86_64-unknown-linux-musl
+          os: ubuntu-24.04
+        - target: i686-unknown-linux-gnu
+          os: ubuntu-24.04
+        - target: aarch64-unknown-linux-gnu
+          os: ubuntu-24.04-arm
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        targets: ${{ matrix.target }}
+    - name: Install 32-bit C toolchain
+      if: matrix.target == 'i686-unknown-linux-gnu'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-multilib
+    - name: Test walkdir
+      run: cargo test -p walkdir --target ${{ matrix.target }} --verbose
+
+  check-target:
+    name: check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+        - x86_64-unknown-redox
+        - x86_64-linux-android
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        targets: ${{ matrix.target }}
+    - name: Check walkdir
+      run: cargo check -p walkdir --target ${{ matrix.target }} --verbose
+
+  test-vm:
+    name: test (${{ matrix.os }} ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: freebsd
+          version: '15.1'
+          install-rust: sudo env ASSUME_ALWAYS_YES=yes pkg install -y rust
+        - os: openbsd
+          version: '8.0'
+          install-rust: sudo pkg_add -I rust
+        - os: netbsd
+          version: '11.1'
+          install-rust: |
+            export PATH="/usr/pkg/bin:/usr/pkg/sbin:$PATH"
+            sudo pkgin -y install rust
+        - os: dragonflybsd
+          version: '6.4.2'
+          # Cargo needs the OpenSSL ABI from the current package repository.
+          install-rust: |
+            sudo pkg upgrade -y
+            sudo pkg install -y rust
+        - os: midnightbsd
+          version: '4.0.4'
+          # mport can return 1 even after installing the package.
+          install-rust: sudo mport install rust || command -v cargo
+        - os: haiku
+          version: r1beta6
+          install-rust: pkgman install -y rust_bin gcc haiku_devel
+        - os: omnios
+          version: r151060
+          install-rust: |
+            sudo pkg set-publisher -O https://pkg.omnios.org/r151060/extra extra.omnios
+            sudo pkg install ooce/developer/rust
+            export PATH="/opt/ooce/bin:$PATH"
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Start VM
+      uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+      with:
+        operating_system: ${{ matrix.os }}
+        version: ${{ matrix.version }}
+        shell: sh
+        sync_files: runner-to-vm
+    - name: Test walkdir
+      shell: cpa.sh {0}
+      run: |
+        set -eu
+        uname -a
+        ${{ matrix.install-rust }}
+        rustc --version
+        cargo test -p walkdir --verbose
+
+  test-wasi:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        targets: wasm32-wasip1
+    - name: Install Wasmtime
+      uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1
+      with:
+        version: '51.0.0'
+    - name: Test walkdir
+      run: |
+        wasi_tmp=$(mktemp -d)
+        # Insta needs an explicit workspace root to avoid spawning Cargo.
+        runner="wasmtime run --dir=. --dir=$wasi_tmp::/tmp"
+        export CARGO_TARGET_WASM32_WASIP1_RUNNER="$runner --env=INSTA_WORKSPACE_ROOT=."
+        cargo test -p walkdir --target wasm32-wasip1 --lib --verbose
+
   rustfmt:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
     - name: Install Rust
       uses: dtolnay/rust-toolchain@master
       with:

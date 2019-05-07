@@ -1,12 +1,13 @@
 walkdir
 =======
 A cross platform Rust library for efficiently walking a directory recursively.
-Comes with support for following symbolic links, controlling the number of
-open file descriptors and efficient mechanisms for pruning the entries in the
-directory tree.
+Comes with support for following symbolic links, controlling the number
+of open file descriptors and efficient mechanisms for pruning the entries
+in the directory tree. This library is also robust with respect to
+Time-Of-Check-Time-Of-Use (TOCTOU) errors.
 
 [![Build status](https://github.com/BurntSushi/walkdir/workflows/ci/badge.svg)](https://github.com/BurntSushi/walkdir/actions)
-[![](https://meritbadge.herokuapp.com/walkdir)](https://crates.io/crates/walkdir)
+[![crates.io](https://img.shields.io/crates/v/walkdir.svg)](https://crates.io/crates/walkdir)
 
 Dual-licensed under MIT or the [UNLICENSE](https://unlicense.org/).
 
@@ -21,8 +22,10 @@ To use this crate, add `walkdir` as a dependency to your project's
 
 ```toml
 [dependencies]
-walkdir = "2"
+walkdir = "3"
 ```
+
+Or run `cargo add walkdir`.
 
 ### Example
 
@@ -69,17 +72,10 @@ This uses the `filter_entry` iterator adapter to avoid yielding hidden files
 and directories efficiently:
 
 ```rust,no_run
-use walkdir::{DirEntry, WalkDir};
-
-fn is_hidden(entry: &DirEntry) -> bool {
-    entry.file_name()
-         .to_str()
-         .map(|s| s.starts_with("."))
-         .unwrap_or(false)
-}
+use walkdir::WalkDir;
 
 let walker = WalkDir::new("foo").into_iter();
-for entry in walker.filter_entry(|e| !is_hidden(e)) {
+for entry in walker.filter_entry(|entry| !entry.is_hidden()) {
     let entry = entry.unwrap();
     println!("{}", entry.path().display());
 }
@@ -87,7 +83,8 @@ for entry in walker.filter_entry(|e| !is_hidden(e)) {
 
 ### Minimum Rust version policy
 
-This crate's minimum supported `rustc` version is `1.60.0`.
+This crate uses Rust 2024 and its minimum supported `rustc` version is
+`1.85.0`.
 
 The current policy is that the minimum Rust version required to use this crate
 can be increased in minor version updates. For example, if `crate 1.0` requires
@@ -125,15 +122,20 @@ find $DIR
 time find $DIR
 
 # Compile and test speed of `walkdir` crate:
-cargo build --release --example walkdir
-time ./target/release/examples/walkdir $DIR
+cargo build --release -p walkdir-list
+time ./target/release/walkdir-list recursive --same-file-system --backend cursor $DIR
 
 # Compile and test speed of glibc's `nftw`:
 gcc -O3 -o nftw ./compare/nftw.c
 time ./nftw $DIR
 
+# Compile and test speed of glibc's `fts`:
+gcc -O3 -o fts ./compare/fts.c
+time ./fts $DIR
+
 # For shits and giggles, test speed of Python's (2 or 3) os.walk:
 time python ./compare/walk.py $DIR
 ```
 
-On my system, the performance of `walkdir`, `find` and `nftw` is comparable.
+On my system with `DIR=/`, the performance of `walkdir` is generally faster
+than `find` or `nftw`. It has similar performance characteristics as `fts`.
