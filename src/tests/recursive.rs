@@ -1123,6 +1123,77 @@ fn same_file_system() {
     assert_eq!(expected, r.sorted_paths());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn same_file_system_skip_current_dir_symlink() {
+    use std::path::Path;
+
+    if !Path::new("/sys").is_dir() {
+        return;
+    }
+
+    let dir = Dir::tmp();
+    dir.touch("z-file");
+    dir.symlink_dir("/sys", "a-link");
+
+    let mut it = WalkDir::new(dir.path())
+        .same_file_system(true)
+        .follow_links(true)
+        .sort_by_file_name()
+        .into_iter();
+    let mut paths = vec![];
+    loop {
+        let entry = match it.next() {
+            None => break,
+            Some(Err(err)) => panic!("ERROR: {}", err),
+            Some(Ok(entry)) => entry,
+        };
+        if entry.file_type().is_dir() && entry.path() == dir.join("a-link") {
+            it.skip_current_dir();
+        }
+        paths.push(entry.path().to_path_buf());
+    }
+    let expected =
+        vec![dir.path().to_path_buf(), dir.join("a-link"), dir.join("z-file")];
+    assert_eq!(expected, paths);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn same_file_system_skip_current_dir() {
+    use std::path::Path;
+
+    if !Path::new("/proc").is_dir() {
+        return;
+    }
+
+    let mut expected = vec![PathBuf::from("/")];
+    for entry in fs::read_dir("/").unwrap() {
+        expected.push(entry.unwrap().path());
+    }
+    expected.sort();
+
+    let mut it = WalkDir::new("/")
+        .max_depth(1)
+        .same_file_system(true)
+        .sort_by_file_name()
+        .into_iter();
+    let mut paths = vec![];
+    loop {
+        let entry = match it.next() {
+            None => break,
+            Some(Err(err)) => panic!("ERROR: {}", err),
+            Some(Ok(entry)) => entry,
+        };
+        if entry.file_type().is_dir() && entry.path() == Path::new("/proc") {
+            it.skip_current_dir();
+        }
+        paths.push(entry.path().to_path_buf());
+    }
+    paths.sort();
+    assert_eq!(expected, paths);
+}
+
 // Tests that skip_current_dir doesn't destroy internal invariants.
 //
 // See: https://github.com/BurntSushi/walkdir/issues/118

@@ -885,13 +885,7 @@ impl IntoIter {
         }
         let is_normal_dir = !dent.file_type().is_symlink() && dent.is_dir();
         if is_normal_dir {
-            if self.opts.same_file_system && dent.depth() > 0 {
-                if itry!(self.is_same_file_system(&dent)) {
-                    itry!(self.push(&dent));
-                }
-            } else {
-                itry!(self.push(&dent));
-            }
+            itry!(self.push(&dent));
         } else if dent.depth() == 0
             && dent.file_type().is_symlink()
             && self.opts.follow_root_links
@@ -938,26 +932,38 @@ impl IntoIter {
     }
 
     fn push(&mut self, dent: &DirEntry) -> Result<()> {
+        let read_dir = !self.opts.same_file_system
+            || dent.depth() == 0
+            || self.is_same_file_system(dent)?;
         // Make room for another open file descriptor if we've hit the max.
         let free =
             self.stack_list.len().checked_sub(self.oldest_opened).unwrap();
-        if free == self.opts.max_open {
+        if read_dir && free == self.opts.max_open {
             self.stack_list[self.oldest_opened].close();
         }
-        // Open a handle to reading the directory's entries.
-        let rd = fs::read_dir(dent.path()).map_err(|err| {
-            Some(Error::from_path(self.depth, dent.path().to_path_buf(), err))
-        });
-        let mut list = DirList::Opened { depth: self.depth, it: rd };
-        if let Some(ref mut cmp) = self.opts.sorter {
-            let mut entries: Vec<_> = list.collect();
-            entries.sort_by(|a, b| match (a, b) {
-                (&Ok(ref a), &Ok(ref b)) => cmp(a, b),
-                (&Err(_), &Err(_)) => Ordering::Equal,
-                (&Ok(_), &Err(_)) => Ordering::Greater,
-                (&Err(_), &Ok(_)) => Ordering::Less,
+        let mut list;
+        if read_dir {
+            // Open a handle to reading the directory's entries.
+            let rd = fs::read_dir(dent.path()).map_err(|err| {
+                Some(Error::from_path(
+                    self.depth,
+                    dent.path().to_path_buf(),
+                    err,
+                ))
             });
-            list = DirList::Closed(entries.into_iter());
+            list = DirList::Opened { depth: self.depth, it: rd };
+            if let Some(ref mut cmp) = self.opts.sorter {
+                let mut entries: Vec<_> = list.collect();
+                entries.sort_by(|a, b| match (a, b) {
+                    (&Ok(ref a), &Ok(ref b)) => cmp(a, b),
+                    (&Err(_), &Err(_)) => Ordering::Equal,
+                    (&Ok(_), &Err(_)) => Ordering::Greater,
+                    (&Err(_), &Ok(_)) => Ordering::Less,
+                });
+                list = DirList::Closed(entries.into_iter());
+            }
+        } else {
+            list = DirList::Closed(vec![].into_iter());
         }
         if self.opts.follow_links {
             let ancestor = Ancestor::new(dent.path())
@@ -976,7 +982,7 @@ impl IntoIter {
         // We could move the close of the stream above into this if-body, but
         // then we would have more than the maximum number of file descriptors
         // open at a particular point in time.
-        if free == self.opts.max_open {
+        if read_dir && free == self.opts.max_open {
             // Unwrap is safe here because self.oldest_opened is guaranteed to
             // never be greater than `self.stack_list.len()`, which implies
             // that the subtraction won't underflow and that adding 1 will
