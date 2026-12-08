@@ -118,6 +118,8 @@ jobs:
         target:
         - x86_64-unknown-redox
         - x86_64-linux-android
+        - armv7-linux-androideabi
+        - i686-linux-android
     steps:
     - name: Checkout repository
       uses: actions/checkout@v7

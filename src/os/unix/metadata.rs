@@ -90,8 +90,15 @@ impl Metadata {
         Metadata { stat }
     }
 
+    fn mode_t(&self) -> libc::mode_t {
+        // On 32-bit Android, stat64.st_mode is u32 but mode_t is u16.
+        // The kernel fills st_mode from kstat.mode, an unsigned 16-bit
+        // umode_t, so the value always fits.
+        self.stat.st_mode.try_into().unwrap()
+    }
+
     pub(crate) fn file_type(&self) -> FileType {
-        FileType::from_stat_mode(self.stat.st_mode)
+        FileType::from_stat_mode(self.mode_t())
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -111,7 +118,7 @@ impl Metadata {
     }
 
     pub(crate) fn permissions(&self) -> Permissions {
-        Permissions { mode: self.stat.st_mode }
+        Permissions { mode: self.mode_t() }
     }
 
     pub(crate) fn modified(&self) -> io::Result<SystemTime> {
