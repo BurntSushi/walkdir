@@ -17,8 +17,7 @@ use crate::os::unix::util::{path_with_cstr, to_err_with};
 
 cfg_select! {
     all(target_os = "linux", any(target_env = "gnu", target_env = "musl")) => {
-        mod linux;
-        use self::linux::Stat;
+        use super::statx::Stat;
     }
     _ => {
         type Stat = stat64;
