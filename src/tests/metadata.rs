@@ -26,6 +26,23 @@ fn absolute_metadata_paths() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn linux_creation_time() {
+    let tmpdir = TempDir::new();
+    let path = tmpdir.join("file");
+    fs::write(&path, b"").unwrap();
+
+    let entry =
+        crate::WalkDir::new(&path).into_iter().next().unwrap().unwrap();
+    let metadata = entry.metadata().unwrap();
+    assert!(metadata.is_file());
+    // Some kernels and filesystems cannot report birth time.
+    if let Ok(expected) = fs::metadata(&path).unwrap().created() {
+        assert_eq!(metadata.created().unwrap(), expected);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_metadata_ext() {

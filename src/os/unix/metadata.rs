@@ -15,9 +15,19 @@ use libc::{fstat64, fstatat64, lstat64, stat64};
 
 use crate::os::unix::util::{path_with_cstr, to_err_with};
 
+cfg_select! {
+    all(target_os = "linux", any(target_env = "gnu", target_env = "musl")) => {
+        mod linux;
+        use self::linux::Stat;
+    }
+    _ => {
+        type Stat = stat64;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Metadata {
-    stat: stat64,
+    stat: Stat,
 }
 
 impl Metadata {
@@ -26,6 +36,24 @@ impl Metadata {
         follow_links: bool,
     ) -> io::Result<Metadata> {
         path_with_cstr(path, &|path| {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            {
+                // Like the old stat calls, skip automounts on the final
+                // path component.
+                let mut flags = libc::AT_NO_AUTOMOUNT;
+                if !follow_links {
+                    flags |= libc::AT_SYMLINK_NOFOLLOW;
+                }
+                if let Some(stat) =
+                    Stat::try_statx(libc::AT_FDCWD, path, flags)?
+                {
+                    return Ok(Metadata { stat });
+                }
+            }
+
             let mut stat: MaybeUninit<stat64> = MaybeUninit::uninit();
             if follow_links {
                 // SAFETY: `path` is valid and `stat` is non-null.
@@ -46,6 +74,16 @@ impl Metadata {
     }
 
     pub(crate) fn from_fstat(fd: BorrowedFd<'_>) -> io::Result<Metadata> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        if let Some(stat) =
+            Stat::try_statx(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)?
+        {
+            return Ok(Metadata { stat });
+        }
+
         let mut stat: MaybeUninit<stat64> = MaybeUninit::uninit();
         // SAFETY: The borrowed fd is valid and stat points to writable,
         // correctly aligned storage for the result.
@@ -66,6 +104,18 @@ impl Metadata {
         }
 
         path_with_cstr(name, &|path| {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_env = "gnu", target_env = "musl")
+            ))]
+            if let Some(stat) = Stat::try_statx(
+                dir.as_raw_fd(),
+                path,
+                opts | libc::AT_NO_AUTOMOUNT,
+            )? {
+                return Ok(Metadata { stat });
+            }
+
             let mut stat: MaybeUninit<stat64> = MaybeUninit::uninit();
             // SAFETY: The borrowed fd is valid, `path` is valid and `stat`
             // is non-null.
@@ -87,6 +137,11 @@ impl Metadata {
     }
 
     fn from_stat64(stat: stat64) -> Metadata {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_env = "gnu", target_env = "musl")
+        ))]
+        let stat = Stat::from(stat);
         Metadata { stat }
     }
 
@@ -203,13 +258,6 @@ impl Metadata {
     pub(crate) fn ctime_nsec(&self) -> i64 {
         self.stat.st_ctimensec as i64
     }
-
-    pub(crate) fn created(&self) -> io::Result<SystemTime> {
-        time_from_unix(
-            self.stat.st_birthtime as i64,
-            self.stat.st_birthtimensec as i64,
-        )
-    }
 }
 
 #[cfg(all(unix, not(target_os = "netbsd")))]
@@ -227,32 +275,35 @@ impl Metadata {
     }
 }
 
-#[cfg(not(target_os = "netbsd"))]
 impl Metadata {
-    #[cfg(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "macos",
-        target_os = "ios"
-    ))]
     pub(crate) fn created(&self) -> io::Result<SystemTime> {
-        time_from_unix(
-            self.stat.st_birthtime as i64,
-            self.stat.st_birthtime_nsec as i64,
-        )
-    }
-
-    #[cfg(not(any(
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "macos",
-        target_os = "ios"
-    )))]
-    pub(crate) fn created(&self) -> io::Result<SystemTime> {
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "creation time is not available on this platform currently",
-        ))
+        let birthtime = cfg_select_expr! {
+            target_os = "netbsd" => Some((
+                self.stat.st_birthtime as i64,
+                self.stat.st_birthtimensec as i64,
+            )),
+            any(
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "macos",
+                target_os = "ios",
+            ) => Some((
+                self.stat.st_birthtime as i64,
+                self.stat.st_birthtime_nsec as i64,
+            )),
+            all(
+                target_os = "linux",
+                any(target_env = "gnu", target_env = "musl"),
+            ) => self.stat.birthtime,
+            _ => None,
+        };
+        match birthtime {
+            Some((seconds, nanos)) => time_from_unix(seconds, nanos),
+            None => Err(io::Error::new(
+                io::ErrorKind::Other,
+                "creation time is not available on this platform currently",
+            )),
+        }
     }
 }
 
