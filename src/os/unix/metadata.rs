@@ -91,7 +91,7 @@ impl Metadata {
     }
 
     pub(crate) fn file_type(&self) -> FileType {
-        FileType::from_stat_mode(self.stat.st_mode)
+        FileType::from_stat_mode(self.stat.st_mode as libc::mode_t)
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -111,7 +111,7 @@ impl Metadata {
     }
 
     pub(crate) fn permissions(&self) -> Permissions {
-        Permissions { mode: self.stat.st_mode }
+        Permissions { mode: self.stat.st_mode as libc::mode_t }
     }
 
     pub(crate) fn modified(&self) -> io::Result<SystemTime> {
