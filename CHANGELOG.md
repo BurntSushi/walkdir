@@ -1,5 +1,22 @@
-3.0.0
-=====
+# CHANGELOG
+
+3.1.0 (2026-12-08)
+==================
+Enhancements:
+
+* [10863c9](https://github.com/BurntSushi/walkdir/commit/10863c94e0a8f3ca8d9693db762c13dd5999d99c):
+Add new shallow directory cursor API.
+
+Bug fixes:
+
+* [#229](https://github.com/BurntSushi/walkdir/issues/229), [#230](https://github.com/BurntSushi/walkdir/issues/230):
+Build on `i686-linux-android` and `armv7-linux-androideabi`.
+* [#228](https://github.com/BurntSushi/walkdir/issues/228):
+Add support for `statx` on Linux.
+
+
+3.0.0 (2026-12-07)
+==================
 This release of walkdir corresponds to a complete
 [rewrite of the crate](https://github.com/BurntSushi/walkdir/pull/226).
 
