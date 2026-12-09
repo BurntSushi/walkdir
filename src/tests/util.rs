@@ -10,7 +10,7 @@ use anyhow::Context;
 use super::doctest_helper::tempdir;
 use crate::{
     FileType,
-    cursor::{Cursor, Dir, dir::DirCursorBuffer},
+    cursor::{Cursor, Dir, ReadDirBuffer},
 };
 
 /// Skip the current test if the current environment doesn't support symlinks.
@@ -221,8 +221,9 @@ impl<'a> SnapshotBuilder<'a> {
     /// Snapshot filenames from one directory, recording errors and continuing.
     #[track_caller]
     pub fn non_recursive(&self, dir: Dir) -> String {
-        let mut cursor = match dir.into_cursor() {
-            Ok(cursor) => cursor,
+        let mut buf = ReadDirBuffer::new();
+        let mut read = match dir.read_dir(&mut buf) {
+            Ok(read) => read,
             Err(err) => {
                 return render_snapshot(
                     vec![],
@@ -231,32 +232,27 @@ impl<'a> SnapshotBuilder<'a> {
                 );
             }
         };
-        let mut buf = DirCursorBuffer::new();
         let mut lines = vec![];
         let mut errors = vec![];
         loop {
-            match cursor.advance(&mut buf) {
-                Ok(true) => {
-                    let entry = buf.current();
+            match read.next() {
+                Some(Ok(entry)) => {
                     let file_name = entry.file_name();
-                    if file_name == "." || file_name == ".." {
-                        continue;
-                    }
                     let (path, line) = self.entry(
                         Path::new(file_name),
                         file_name,
-                        FileType(entry.file_type()),
+                        entry.file_type(),
                         None,
                         || {
-                            cursor.dir().symlink_metadata(file_name).map(
+                            entry.parent().symlink_metadata(file_name).map(
                                 |metadata| metadata.permissions().readonly(),
                             )
                         },
                     );
                     lines.push((path, None, line));
                 }
-                Ok(false) => break,
-                Err(err) => errors.push(self.error(err)),
+                None => break,
+                Some(Err(err)) => errors.push(self.error(err)),
             }
         }
         render_snapshot(lines, errors, self.sort)

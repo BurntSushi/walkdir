@@ -7,7 +7,7 @@ use std::{
 use same_file::Handle;
 
 use crate::{
-    cursor::dir::{Dir, DirCursor, DirCursorBuffer, DirEntry, imp},
+    cursor::dir::{Dir, DirEntry, ReadDir, ReadDirBuffer, imp},
     error::{Error, ErrorContext, ErrorContextIO},
     metadata::Metadata,
 };
@@ -461,7 +461,7 @@ pub struct Cursor {
     /// A free list of internal directory cursor buffers. This amortizes
     /// allocation on Linux and Windows where large buffers are used to store
     /// potentially many directory entries at once.
-    free_buffers: Vec<DirCursorBuffer>,
+    free_buffers: Vec<ReadDirBuffer>,
 }
 
 impl Cursor {
@@ -615,12 +615,10 @@ impl Cursor {
         let Some(frame) = self.stack.last_mut() else {
             return;
         };
-        let previous = std::mem::replace(
-            &mut frame.entries,
-            Entries::Buffered { remaining: vec![].into_iter(), current: None },
-        );
-        if let Entries::Streaming(buffer)
-        | Entries::Collecting { buffer, .. } = previous
+        frame.entries =
+            Entries::Buffered { remaining: vec![].into_iter(), current: None };
+        if let Some(buffer) =
+            frame.stream.as_mut().and_then(ReadDir::take_buffer)
         {
             self.free_buffers.push(buffer);
         }
@@ -711,11 +709,7 @@ impl Cursor {
             // The top frame holds this entry, even if `make_room` closes it.
             let frame_index = depth - 1;
             let (dent, followed) = self.stack[frame_index].current();
-            let name = dent.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            self.path.push(name);
+            self.path.push(dent.file_name());
             self.state = State::AdvancePastEntry;
 
             if self.opt.follow_links
@@ -846,10 +840,7 @@ impl Cursor {
                 dir.file_system_id().with_depth(0).with_path(&self.path)?,
             );
         }
-        self.push(
-            dir.into_cursor().with_depth(0).with_path(&self.path)?,
-            handle,
-        );
+        self.push(dir, handle)?;
 
         Ok(())
     }
@@ -942,10 +933,7 @@ impl Cursor {
         {
             return Ok(false);
         }
-        self.push(
-            dir.into_cursor().with_depth(depth).with_path(&self.path)?,
-            handle,
-        );
+        self.push(dir, handle)?;
         Ok(true)
     }
 
@@ -998,32 +986,34 @@ impl Cursor {
         }
     }
 
-    fn push(&mut self, cursor: DirCursor, handle: Option<Handle>) {
-        let mut buffer = self.new_cursor_buffer();
-        buffer.reset();
+    fn push(&mut self, dir: Dir, handle: Option<Handle>) -> Result<(), Error> {
+        let buffer = self.free_buffers.pop().unwrap_or_default();
+        let stream = dir
+            .read_dir(buffer)
+            .with_depth(self.stack.len())
+            .with_path(&self.path)?;
 
         let entries = if self.opt.sorter.is_some() {
-            Entries::Collecting { buffer, entries: vec![] }
+            Entries::Collecting(vec![])
         } else {
-            Entries::Streaming(buffer)
+            Entries::Streaming
         };
         self.stack.push(Frame {
-            cursor: Some(cursor),
+            stream: Some(stream),
             entries,
             followed: None,
             handle,
         });
         self.state = State::ReadDirectory;
+        Ok(())
     }
 
     fn pop(&mut self) {
-        if let Some(frame) = self.stack.pop() {
-            match frame.entries {
-                Entries::Streaming(buffer)
-                | Entries::Collecting { buffer, .. } => {
-                    self.free_buffers.push(buffer);
-                }
-                Entries::Buffered { .. } => {}
+        if let Some(mut stream) =
+            self.stack.pop().and_then(|frame| frame.stream)
+        {
+            if let Some(buffer) = stream.take_buffer() {
+                self.free_buffers.push(buffer);
             }
         }
         self.oldest_opened = self.oldest_opened.min(self.stack.len());
@@ -1039,10 +1029,6 @@ impl Cursor {
             self.free_buffers.push(buffer);
         }
         self.oldest_opened += 1;
-    }
-
-    fn new_cursor_buffer(&mut self) -> DirCursorBuffer {
-        self.free_buffers.pop().unwrap_or_else(|| DirCursorBuffer::new())
     }
 }
 
@@ -1215,7 +1201,7 @@ impl<'a> CursorEntry<'a> {
 /// storage transitions.
 #[derive(Debug)]
 struct Frame {
-    cursor: Option<DirCursor>,
+    stream: Option<ReadDir>,
     entries: Entries,
     /// Target metadata for a link resolved after advancing to it.
     followed: Option<Metadata>,
@@ -1234,84 +1220,82 @@ impl Frame {
         sort_path: &mut PathBuf,
         depth: usize,
         follow_links: bool,
-    ) -> Result<Option<DirCursorBuffer>, Error> {
-        let Entries::Collecting { ref mut buffer, ref mut entries } =
-            self.entries
-        else {
+    ) -> Result<Option<ReadDirBuffer>, Error> {
+        let Entries::Collecting(ref mut entries) = self.entries else {
             return Ok(None);
         };
-        let Some(ref mut cursor) = self.cursor else {
+        let Some(ref mut stream) = self.stream else {
             unreachable!("a collecting directory is still open");
         };
-        while cursor.advance(buffer).with_depth(depth).with_path(path)? {
-            let entry = buffer.current();
+        while let Some(entry) =
+            stream.next().transpose().with_depth(depth).with_path(path)?
+        {
             let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
             let followed = follow_links && entry.file_type().is_symlink();
-            let entry = if followed {
-                let target = cursor.dir().metadata(name).map_err(|err| {
+            let dent = if followed {
+                let target = entry.parent().metadata(name).map_err(|err| {
                     Error::from_path(depth, path.join(name), err)
                 })?;
-                entry.with_metadata(&target.0)
+                entry.inner.with_metadata(&target.0)
             } else {
-                entry
+                entry.inner
             };
-            entries.push(BufferedEntry::new(entry, followed));
+            entries.push(BufferedEntry::new(dent, followed));
         }
 
-        sorter.sort(entries, cursor.dir(), path, sort_path, depth);
+        sorter.sort(entries, stream.dir(), path, sort_path, depth);
 
         let remaining = std::mem::take(entries)
             .into_iter()
             .map(Ok)
             .collect::<Vec<_>>()
             .into_iter();
-        let previous = std::mem::replace(
-            &mut self.entries,
-            Entries::Buffered { remaining, current: None },
-        );
-        match previous {
-            Entries::Collecting { buffer, .. } => Ok(Some(buffer)),
-            _ => unreachable!("only a collecting directory can be sorted"),
-        }
+        self.entries = Entries::Buffered { remaining, current: None };
+        Ok(stream.take_buffer())
     }
 
     fn advance(&mut self) -> io::Result<bool> {
         self.followed = None;
-        match &mut self.entries {
-            Entries::Streaming(buffer) => match &mut self.cursor {
-                Some(cursor) => cursor.advance(buffer),
-                None => unreachable!("a streaming directory is still open"),
-            },
-            Entries::Buffered { remaining, current } => {
+        match self.entries {
+            Entries::Streaming => self
+                .stream
+                .as_mut()
+                .expect("a streaming directory is still open")
+                .advance(),
+            Entries::Buffered { ref mut remaining, ref mut current } => {
                 *current = None;
                 *current = remaining.next().transpose()?;
                 Ok(current.is_some())
             }
-            Entries::Collecting { .. } => {
+            Entries::Collecting(_) => {
                 unreachable!("directory must be sorted before advancing")
             }
         }
     }
 
     fn current(&self) -> (imp::DirEntry<'_>, bool) {
-        let (entry, followed) = match &self.entries {
-            Entries::Streaming(buffer) => (buffer.current(), false),
-            Entries::Buffered { current, .. } => {
+        let (entry, followed) = match self.entries {
+            Entries::Streaming => {
+                let entry = self
+                    .stream
+                    .as_ref()
+                    .and_then(ReadDir::current)
+                    .expect("no current directory entry");
+                (entry.inner, false)
+            }
+            Entries::Buffered { ref current, .. } => {
                 let current = current
                     .as_ref()
                     .expect("no current buffered directory entry");
                 (current.dir_entry.borrowed(), current.followed)
             }
-            Entries::Collecting { .. } => {
+            Entries::Collecting(_) => {
                 unreachable!("directory must be sorted before borrowing")
             }
         };
-        match &self.followed {
+        match self.followed {
             None => (entry, followed),
-            Some(metadata) => (entry.with_metadata(&metadata.0), true),
+            Some(ref metadata) => (entry.with_metadata(&metadata.0), true),
         }
     }
 
@@ -1321,47 +1305,35 @@ impl Frame {
     }
 
     fn dir(&self) -> Option<&Dir> {
-        self.cursor.as_ref().map(DirCursor::dir)
+        self.stream.as_ref().map(ReadDir::dir)
     }
 
     /// Preserve the current entry and buffer the rest before closing.
     /// Eviction only occurs after advancing to a child, so a current entry
     /// is available.
-    fn close(&mut self) -> Option<DirCursorBuffer> {
-        let mut cursor = self.cursor.take()?;
+    fn close(&mut self) -> Option<ReadDirBuffer> {
+        let mut stream = self.stream.take()?;
         self.handle = None;
-        let buffer = match &mut self.entries {
-            Entries::Streaming(buffer) => buffer,
+        match self.entries {
+            Entries::Streaming => {}
             Entries::Buffered { .. } => return None,
-            Entries::Collecting { .. } => {
+            Entries::Collecting(_) => {
                 unreachable!(
                     "only directories with a current child are closed"
                 )
             }
         };
-        let current = Some(BufferedEntry::new(buffer.current(), false));
+        let entry = stream.current().expect("no current directory entry");
+        let current = Some(BufferedEntry::new(entry.inner, false));
         let mut remaining = vec![];
-        loop {
-            match cursor.advance(buffer) {
-                Ok(false) => break,
-                Ok(true) => {
-                    let entry = buffer.current();
-                    let name = entry.file_name();
-                    if name != "." && name != ".." {
-                        remaining.push(Ok(BufferedEntry::new(entry, false)));
-                    }
-                }
-                Err(err) => remaining.push(Err(err)),
-            }
+        while let Some(result) = stream.next() {
+            remaining.push(
+                result.map(|entry| BufferedEntry::new(entry.inner, false)),
+            );
         }
-        let previous = std::mem::replace(
-            &mut self.entries,
-            Entries::Buffered { remaining: remaining.into_iter(), current },
-        );
-        match previous {
-            Entries::Streaming(buffer) => Some(buffer),
-            _ => unreachable!("only a streaming directory needs buffering"),
-        }
+        self.entries =
+            Entries::Buffered { remaining: remaining.into_iter(), current };
+        stream.take_buffer()
     }
 }
 
@@ -1389,11 +1361,8 @@ impl Frame {
 /// `Buffered` state. The next advance exhausts the frame as usual.
 #[derive(Debug)]
 enum Entries {
-    Streaming(DirCursorBuffer),
-    Collecting {
-        buffer: DirCursorBuffer,
-        entries: Vec<BufferedEntry>,
-    },
+    Streaming,
+    Collecting(Vec<BufferedEntry>),
     Buffered {
         remaining: std::vec::IntoIter<io::Result<BufferedEntry>>,
         /// The entry most recently read, retained while visiting its subtree.
@@ -1577,7 +1546,8 @@ mod tests {
             tmpdir.join("a/leaf")
         );
         // Model a read error collected while draining the closed root stream.
-        let Entries::Buffered { remaining, .. } = &mut cursor.stack[0].entries
+        let Entries::Buffered { ref mut remaining, .. } =
+            cursor.stack[0].entries
         else {
             panic!("root stream should have been buffered");
         };

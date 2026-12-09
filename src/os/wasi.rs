@@ -2,10 +2,13 @@
 WASI Preview 1 extensions to filesystem types.
 */
 
-use crate::{FileType, Metadata, OpenOptions, cursor::DirEntry};
+use crate::{
+    FileType, Metadata, OpenOptions,
+    cursor::{DirEntry, ReadDirEntry},
+};
 
-/// WASI-specific extensions to [`DirEntry`](crate::DirEntry) and
-/// [`cursor::DirEntry`](crate::cursor::DirEntry).
+/// WASI-specific extensions to [`crate::DirEntry`], [`DirEntry`] and
+/// [`ReadDirEntry`].
 ///
 /// This trait is sealed and cannot be implemented outside of walkdir.
 pub trait DirEntryExt: crate::os::sealed::Sealed {
@@ -25,6 +28,12 @@ pub trait DirEntryExt: crate::os::sealed::Sealed {
 }
 
 impl DirEntryExt for DirEntry<'_> {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+}
+
+impl DirEntryExt for ReadDirEntry<'_> {
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
