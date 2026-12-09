@@ -74,8 +74,9 @@ fn unix_metadata_ext() {
     let expected = fs::metadata(tmpdir.join("directory")).unwrap();
     let directory = root.open_dir("directory").unwrap();
     assert_matches_std(&directory.self_metadata().unwrap(), &expected);
-    let cursor = directory.into_cursor().unwrap();
-    assert_matches_std(&cursor.dir().self_metadata().unwrap(), &expected);
+    let mut buffer = crate::cursor::ReadDirBuffer::new();
+    let read = directory.read_dir(&mut buffer).unwrap();
+    assert_matches_std(&read.dir().self_metadata().unwrap(), &expected);
 }
 
 #[cfg(unix)]

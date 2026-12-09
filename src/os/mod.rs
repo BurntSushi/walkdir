@@ -37,4 +37,5 @@ mod sealed {
     impl Sealed for crate::OpenOptions {}
     impl Sealed for crate::DirEntry {}
     impl Sealed for crate::cursor::DirEntry<'_> {}
+    impl Sealed for crate::cursor::ReadDirEntry<'_> {}
 }

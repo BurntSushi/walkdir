@@ -409,8 +409,8 @@ fn windows_directory_access() {
     let child = root.open_dir_with("child", &opts).unwrap();
     child.file_system_id().unwrap();
 
-    let mut cursor = child.into_cursor().unwrap();
-    let mut buffer = crate::cursor::dir::DirCursorBuffer::new();
-    assert!(cursor.advance(&mut buffer).is_err());
-    assert!(!cursor.advance(&mut buffer).unwrap());
+    let mut buffer = crate::cursor::ReadDirBuffer::new();
+    let mut read = child.read_dir(&mut buffer).unwrap();
+    assert!(read.next().unwrap().is_err());
+    assert!(read.next().is_none());
 }

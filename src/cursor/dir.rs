@@ -1,4 +1,10 @@
-use std::{borrow::Cow, ffi::OsStr, fs::File, io, path::Path};
+use std::{
+    borrow::{BorrowMut, Cow},
+    ffi::OsStr,
+    fs::File,
+    io,
+    path::Path,
+};
 
 cfg_select! {
     target_os = "linux" => {
@@ -471,9 +477,47 @@ impl Dir {
         self.0.same_file_handle_at(path)
     }
 
-    pub(crate) fn into_cursor(self) -> io::Result<DirCursor> {
+    /// Reads this directory's immediate children using a reusable buffer.
+    ///
+    /// This consumes the directory so the returned reader can keep its handle
+    /// open while entries are read. The reader omits `.` and `..`. Pass a
+    /// mutable reference to keep ownership of the buffer, or pass the buffer
+    /// by value to let the reader own it. Use [`ReadDir::take_buffer`] to
+    /// recover an owned buffer for another directory. Entries borrow from
+    /// the reader until its next advance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a directory stream cannot be opened. A buffer
+    /// passed by value is dropped in that case. Errors while reading entries
+    /// are returned by [`ReadDir::next`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use walkdir::cursor::{Dir, ReadDirBuffer};
+    ///
+    /// let mut buffer = ReadDirBuffer::new();
+    /// for path in ["src", "tests"] {
+    ///     let mut read = Dir::open(path)?.read_dir(&mut buffer)?;
+    ///     while let Some(entry) = read.next() {
+    ///         println!("{}", entry?.file_name().to_string_lossy());
+    ///     }
+    /// }
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn read_dir<B: BorrowMut<ReadDirBuffer>>(
+        self,
+        mut buffer: B,
+    ) -> io::Result<ReadDir<B>> {
         let (dir, reader) = self.0.into_cursor()?;
-        Ok(DirCursor { dir: Dir(dir), reader })
+        buffer.borrow_mut().0.reset();
+        Ok(ReadDir {
+            dir: Dir(dir),
+            reader,
+            buffer: Some(buffer),
+            has_current: false,
+        })
     }
 
     pub(crate) fn file_system_id(&self) -> io::Result<u64> {
@@ -481,45 +525,138 @@ impl Dir {
     }
 }
 
+/// Reusable storage for reading one directory at a time.
+///
+/// Reusing this buffer may avoid new allocations.
 #[derive(Debug)]
-pub(crate) struct DirCursor {
+pub struct ReadDirBuffer(imp::DirCursorBuffer);
+
+impl ReadDirBuffer {
+    /// Creates an empty buffer for [`Dir::read_dir`].
+    pub fn new() -> ReadDirBuffer {
+        ReadDirBuffer(imp::DirCursorBuffer::new())
+    }
+}
+
+impl Default for ReadDirBuffer {
+    fn default() -> ReadDirBuffer {
+        ReadDirBuffer::new()
+    }
+}
+
+/// A shallow reader for the immediate children of a [`Dir`].
+///
+/// This reader is streaming: each entry borrows from it, so the next entry
+/// cannot be requested until the previous one is released. It skips `.` and
+/// `..` and does not descend into child directories.
+///
+/// The reader can own a [`ReadDirBuffer`] or borrow one mutably.
+#[derive(Debug)]
+pub struct ReadDir<B = ReadDirBuffer> {
     dir: Dir,
     reader: imp::DirCursor,
+    buffer: Option<B>,
+    has_current: bool,
 }
 
-impl DirCursor {
-    /// Advance without borrowing the current entry.
+impl<B: BorrowMut<ReadDirBuffer>> ReadDir<B> {
+    /// Returns the next child, or `None` when the directory is exhausted or
+    /// the buffer has been taken.
     ///
-    /// Returns false when the directory has no more entries.
-    pub(crate) fn advance(
-        &mut self,
-        buf: &mut DirCursorBuffer,
-    ) -> io::Result<bool> {
-        self.reader.advance(&mut self.dir.0, &mut buf.0)
+    /// Read errors are returned as they occur.
+    pub fn next(&mut self) -> Option<io::Result<ReadDirEntry<'_>>> {
+        match self.advance() {
+            Ok(true) => self.current().map(Ok),
+            Ok(false) => None,
+            Err(err) => Some(Err(err)),
+        }
     }
 
-    pub(crate) fn dir(&self) -> &Dir {
+    /// Advances to the next child and returns whether one is available.
+    /// Use [`ReadDir::current`] to borrow it without advancing again.
+    /// Returns `Ok(false)` at the end of the directory or after the buffer
+    /// has been taken.
+    pub fn advance(&mut self) -> io::Result<bool> {
+        self.has_current = false;
+        let Some(buffer) = self.buffer.as_mut() else {
+            return Ok(false);
+        };
+        let buffer = &mut buffer.borrow_mut().0;
+        while self.reader.advance(&mut self.dir.0, buffer)? {
+            let entry = buffer.current();
+            let name = entry.file_name();
+            if name != "." && name != ".." {
+                self.has_current = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Borrows the current child without advancing the reader.
+    /// Returns `None` before the first successful advance, after an error,
+    /// at the end of the directory, or after the buffer has been taken.
+    pub fn current(&self) -> Option<ReadDirEntry<'_>> {
+        if !self.has_current {
+            return None;
+        }
+        let buffer = self.buffer.as_ref()?;
+        Some(ReadDirEntry {
+            inner: buffer.borrow().0.current(),
+            parent: &self.dir,
+        })
+    }
+
+    /// Returns the directory whose children are being read.
+    pub fn dir(&self) -> &Dir {
         &self.dir
     }
+
+    /// Takes the buffer for reuse and stops reading this directory.
+    /// The directory remains available through [`ReadDir::dir`]. Returns
+    /// `None` if the buffer has already been taken.
+    pub fn take_buffer(&mut self) -> Option<B> {
+        self.has_current = false;
+        self.buffer.take()
+    }
 }
 
+/// An immediate child borrowed from a [`ReadDir`].
 #[derive(Debug)]
-pub(crate) struct DirCursorBuffer(imp::DirCursorBuffer);
+pub struct ReadDirEntry<'a> {
+    pub(crate) inner: imp::DirEntry<'a>,
+    parent: &'a Dir,
+}
 
-impl DirCursorBuffer {
-    pub(crate) fn new() -> DirCursorBuffer {
-        DirCursorBuffer(imp::DirCursorBuffer::new())
+impl ReadDirEntry<'_> {
+    /// Returns the directory containing this entry.
+    pub fn parent(&self) -> &Dir {
+        self.parent
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.0.reset();
+    /// Returns this entry's file name, relative to [`ReadDir::dir`].
+    pub fn file_name(&self) -> &OsStr {
+        self.inner.file_name()
     }
 
-    /// Borrow the current entry after `advance` returns true.
-    ///
-    /// Panics if there is no current entry.
-    pub(crate) fn current(&self) -> imp::DirEntry<'_> {
-        self.0.current()
+    /// Returns this entry's file type without following symbolic links.
+    pub fn file_type(&self) -> FileType {
+        FileType(self.inner.file_type())
+    }
+
+    /// Returns metadata cached for this entry, if available.
+    /// This never queries the filesystem. For a symbolic link, the metadata
+    /// describes the link itself.
+    pub fn cached_metadata(&self) -> Option<Metadata> {
+        cfg_select_expr! {
+            windows => Some(Metadata(self.inner.metadata())),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this entry is hidden.
+    pub fn is_hidden(&self) -> bool {
+        self.inner.is_hidden()
     }
 }
 

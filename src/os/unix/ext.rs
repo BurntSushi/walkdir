@@ -5,10 +5,11 @@ use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 
 use crate::{
     FileType, Metadata, OpenOptions, Permissions,
-    cursor::{DirEntry, dir::imp},
+    cursor::{DirEntry, ReadDirEntry, dir::imp},
 };
 
-/// Unix-specific extensions to [`crate::DirEntry`] and [`DirEntry`].
+/// Unix-specific extensions to [`crate::DirEntry`], [`DirEntry`] and
+/// [`ReadDirEntry`].
 ///
 /// This trait is sealed and cannot be implemented outside of walkdir.
 pub trait DirEntryExt: crate::os::sealed::Sealed {
@@ -32,6 +33,12 @@ pub trait DirEntryExt: crate::os::sealed::Sealed {
 }
 
 impl DirEntryExt for DirEntry<'_> {
+    fn ino(&self) -> u64 {
+        self.inner.ino()
+    }
+}
+
+impl DirEntryExt for ReadDirEntry<'_> {
     fn ino(&self) -> u64 {
         self.inner.ino()
     }
