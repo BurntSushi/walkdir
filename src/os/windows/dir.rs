@@ -245,7 +245,7 @@ impl Dir {
         // enough for the header and filename. Both handles and the writable
         // status block remain valid throughout this synchronous operation.
         let status = unsafe {
-            (*info).Anonymous.ReplaceIfExists = 1;
+            (*info).Anonymous.ReplaceIfExists = true.into();
             (*info).RootDirectory = root;
             (*info).FileNameLength = name_len;
             ptr::copy_nonoverlapping(
@@ -864,7 +864,7 @@ fn layout(capacity: usize) -> Layout {
 }
 
 fn mark_for_deletion(handle: BorrowedHandle<'_>) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true.into() };
     // SAFETY: The borrowed handle is valid and info has the size and
     // alignment required for FILE_DISPOSITION_INFO.
     let result = unsafe {
@@ -927,10 +927,10 @@ fn nt_create_file_with_name(
     let mut security_qos = SECURITY_QUALITY_OF_SERVICE {
         Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
         ImpersonationLevel: ((opts.security_qos_flags >> 16) & 3) as i32,
-        ContextTrackingMode: u8::from(
+        ContextTrackingMode: Into::into(
             opts.security_qos_flags & SECURITY_CONTEXT_TRACKING != 0,
         ),
-        EffectiveOnly: u8::from(
+        EffectiveOnly: Into::into(
             opts.security_qos_flags & SECURITY_EFFECTIVE_ONLY != 0,
         ),
     };
