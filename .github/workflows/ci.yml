@@ -61,6 +61,12 @@ jobs:
         - build: win-gnu
           os: windows-latest
           rust: stable-x86_64-gnu
+        - build: nightly-win-msvc
+          os: windows-latest
+          rust: nightly
+        - build: nightly-win-gnu
+          os: windows-latest
+          rust: nightly-x86_64-gnu
     steps:
     - name: Checkout repository
       uses: actions/checkout@v7
@@ -73,7 +79,8 @@ jobs:
       run: cargo doc --verbose
     - if: startsWith(matrix.build, 'pinned-') == false
       run: cargo test --verbose
-    - if: matrix.build == 'nightly'
+    - if: startsWith(matrix.build, 'nightly')
+      shell: sh
       run: |
         set -x
         cargo generate-lockfile -Z minimal-versions
