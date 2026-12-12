@@ -1,5 +1,13 @@
 # CHANGELOG
 
+3.1.1 (2026-12-12)
+==================
+Bug fixes:
+
+* [#235](https://github.com/BurntSushi/walkdir/issues/235):
+Relax windows-sys dependency version constraints.
+
+
 3.1.0 (2026-12-08)
 ==================
 Enhancements:
